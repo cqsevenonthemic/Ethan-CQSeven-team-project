@@ -147,6 +147,10 @@ namespace Ethan.CQSeven.RobotSim
             if (_rayLines == null || _rayLines.Length == 0)
                 return _lastScan;
 
+            // Ensure newly instantiated wall colliders (e.g. Frame 0 before first FixedUpdate when
+            // m_AutoSyncTransforms is disabled) are synchronized in PhysX prior to raycasting.
+            Physics.SyncTransforms();
+
             var samples = new LidarRaySample[_rayLines.Length];
             var rayOrigin = robot.transform.position + Vector3.up * lidarHeight;
             var forward = robot.transform.forward;

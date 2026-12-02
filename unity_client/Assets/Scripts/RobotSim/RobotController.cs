@@ -42,6 +42,12 @@ namespace Ethan.CQSeven.RobotSim
         private int _replayLeftTurnStepCount;
         private int _replayRightTurnStepCount;
 
+        // 3D Micromouse visual rig & mission LED state
+        private MicromouseVisualBuilder _visualRig;
+        private StateMachineTrigger _stateMachine;
+        private string _replayCarrySlot;
+        private bool _replayBothDelivered;
+
         public event Action<RobotAction> ActionStarted;
         public event Action<RobotActionResult> ActionCompleted;
         public event Action<RobotPose> PoseChanged;
@@ -74,6 +80,8 @@ namespace Ethan.CQSeven.RobotSim
                 speedMultiplier = 1f;
             if (maze == null)
                 maze = FindFirstObjectByType<MazeBuilder>();
+            _visualRig = new MicromouseVisualBuilder();
+            _visualRig.BuildUnder(transform);
             Initialize(maze, new RobotPose(initialCell, initialHeading));
         }
 
@@ -83,10 +91,62 @@ namespace Ethan.CQSeven.RobotSim
                 maze = FindFirstObjectByType<MazeBuilder>();
             if (!_initialized && maze != null)
                 Initialize(maze, new RobotPose(initialCell, initialHeading));
+
+            _stateMachine = FindFirstObjectByType<StateMachineTrigger>();
+            if (_stateMachine != null)
+                _stateMachine.ReplaySlotsVisualStateChanged += OnReplaySlotsVisualStateChanged;
+        }
+
+        private void OnDestroy()
+        {
+            if (_stateMachine != null)
+                _stateMachine.ReplaySlotsVisualStateChanged -= OnReplaySlotsVisualStateChanged;
+            if (_visualRig != null)
+            {
+                _visualRig.Dispose();
+                _visualRig = null;
+            }
+        }
+
+        private void OnReplaySlotsVisualStateChanged(string carrySlotId, bool s1Delivered, bool s2Delivered)
+        {
+            _replayCarrySlot = carrySlotId;
+            _replayBothDelivered = s1Delivered && s2Delivered;
+        }
+
+        private Color ResolveMissionLedColor()
+        {
+            var cyan = new Color(0.22f, 0.91f, 1.00f, 1f);
+            var gold = new Color(1.00f, 0.75f, 0.23f, 1f);
+            var green = new Color(0.17f, 0.91f, 0.53f, 1f);
+
+            if (_stateMachine == null)
+                return cyan;
+
+            if (_stateMachine.IsReplayMode)
+            {
+                if (!string.IsNullOrEmpty(_replayCarrySlot)) return gold;
+                if (_replayBothDelivered) return green;
+                return cyan;
+            }
+
+            if (!string.IsNullOrEmpty(_stateMachine.CarrySlot))
+                return gold;
+
+            var deliveredCount = 0;
+            foreach (var st in _stateMachine.Stations)
+            {
+                if (st != null && string.Equals(st.State, ProtocolConstants.SlotStates.Delivered, StringComparison.OrdinalIgnoreCase))
+                    deliveredCount++;
+            }
+            return deliveredCount >= 2 ? green : cyan;
         }
 
         private void Update()
         {
+            if (_visualRig != null)
+                _visualRig.UpdateAnimation(Time.deltaTime, _isAnimating, _activeAction, _actionDurationSeconds, ResolveMissionLedColor());
+
             if (!_isAnimating)
                 return;
 

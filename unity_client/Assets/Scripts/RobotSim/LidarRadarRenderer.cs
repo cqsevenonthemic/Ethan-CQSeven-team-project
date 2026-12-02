@@ -4,14 +4,19 @@ using UnityEngine;
 namespace Ethan.CQSeven.RobotSim
 {
     /// <summary>
-    /// Renders the real-time 2D LiDAR radar scope texture (312x190) with scan rays, hit point clouds,
-    /// distance grid arcs, blind zone indicator, angle guide lines, and robot heading cursor.
-    /// Manages the underlying Texture2D lifecycle cleanly.
+    /// Renders the real-time 2D LiDAR polar scope texture (312x190) with 180-degree forward sector fill,
+    /// smooth angular gradient from left warm orange-red (#FF6E30) to right electric cyan (#38E8FF),
+    /// distance grid arcs, blind zone indicator, radial angle guides, and glowing hit point clouds.
     /// </summary>
     public sealed class LidarRadarRenderer : IDisposable
     {
         public const int RadarWidth = 312;
         public const int RadarHeight = 190;
+
+        // Exact palette stops: Left #FF6E30 -> Mid vibrant aqua-gold -> Right #38E8FF
+        private static readonly Color LeftOrangeRed = new Color(1.000f, 0.431f, 0.188f, 1f);
+        private static readonly Color MidSolarAqua = new Color(0.450f, 0.860f, 0.920f, 1f);
+        private static readonly Color RightElectricCyan = new Color(0.220f, 0.910f, 1.000f, 1f);
 
         private Texture2D _radarTexture;
         private Color32[] _radarPixels;
@@ -24,7 +29,8 @@ namespace Ethan.CQSeven.RobotSim
                 Dispose();
 
             _radarTexture = new Texture2D(RadarWidth, RadarHeight, TextureFormat.RGBA32, false);
-            _radarTexture.filterMode = FilterMode.Point;
+            _radarTexture.filterMode = FilterMode.Bilinear;
+            _radarTexture.wrapMode = TextureWrapMode.Clamp;
             _radarPixels = new Color32[RadarWidth * RadarHeight];
         }
 
@@ -38,13 +44,11 @@ namespace Ethan.CQSeven.RobotSim
             if (_radarPixels == null || _radarTexture == null)
                 return;
 
-            var bgColor = new Color32(8, 14, 22, 255);
-            var gridColor = new Color32(28, 55, 82, 100);
-            var blindColor = new Color32(160, 40, 40, 180);
-            var beamColor = new Color32(35, 110, 150, 40);
-            var robotColor = new Color32(0, 240, 255, 255);
+            var bgColor = new Color32(7, 13, 22, 255);
+            var gridColor = new Color32(42, 82, 118, 90);
+            var blindColor = new Color32(195, 62, 52, 175);
+            var robotColor = new Color32(56, 232, 255, 255);
 
-            // Fill background
             for (var i = 0; i < _radarPixels.Length; i++)
                 _radarPixels[i] = bgColor;
 
@@ -53,7 +57,30 @@ namespace Ethan.CQSeven.RobotSim
             var maxRadius = 160f;
             var scale = maxRadius / Mathf.Max(0.1f, maxRange);
 
-            // Draw semi-circular grid rings: 1m, 2m, 3m, 4.5m
+            // 1. Soft gradient sector fill & ray beams (drawn under grid rings for clean depth)
+            if (rays != null && rays.Length > 0)
+            {
+                var minR = minRange * scale;
+                for (var i = 0; i < rays.Length; i++)
+                {
+                    var ray = rays[i];
+                    var angleDeg = ray.RelativeAngleDegrees;
+                    var gradColor = EvaluateAngleGradient(angleDeg);
+                    var dist = ray.HasHit ? Mathf.Min(ray.Distance, maxRange) : maxRange;
+                    var hitR = dist * scale;
+
+                    // Sub-sample 2 micro-angles around each ray so the 180-degree fan is smooth without moire gaps
+                    for (var sub = -1; sub <= 1; sub += 2)
+                    {
+                        var rad = (angleDeg + sub * 0.35f) * Mathf.Deg2Rad;
+                        var sinA = Mathf.Sin(rad);
+                        var cosA = Mathf.Cos(rad);
+                        DrawGradientSectorRay(cx, cy, sinA, cosA, minR, hitR, maxRadius, gradColor, ray.HasHit);
+                    }
+                }
+            }
+
+            // 2. Polar distance rings: 1m, 2m, 3m, 4.5m
             float[] ringDistances = { 1.0f, 2.0f, 3.0f, 4.5f };
             for (var d = 0; d < ringDistances.Length; d++)
             {
@@ -61,11 +88,10 @@ namespace Ethan.CQSeven.RobotSim
                 DrawSemiCircleRing(cx, cy, r, gridColor);
             }
 
-            // Draw blind zone ring (0.15m)
-            var blindR = minRange * scale;
-            DrawSemiCircleRing(cx, cy, blindR, blindColor);
+            // 3. Blind zone ring (0.15m)
+            DrawSemiCircleRing(cx, cy, minRange * scale, blindColor);
 
-            // Draw radial angle guide lines: -90, -45, 0, +45, +90
+            // 4. Radial angle guide lines: -90, -45, 0, +45, +90
             float[] guideAngles = { -90f, -45f, 0f, 45f, 90f };
             for (var a = 0; a < guideAngles.Length; a++)
             {
@@ -75,42 +101,77 @@ namespace Ethan.CQSeven.RobotSim
                 DrawLine(cx, cy, gx, gy, gridColor);
             }
 
-            // Draw LiDAR rays and hit point cloud
+            // 5. Glowing hit point cloud dots with #FF6E30 -> #38E8FF smooth gradient
             if (rays != null)
             {
                 for (var i = 0; i < rays.Length; i++)
                 {
                     var ray = rays[i];
+                    if (!ray.HasHit || ray.Distance < minRange)
+                        continue;
+
                     var rad = ray.RelativeAngleDegrees * Mathf.Deg2Rad;
-                    var dist = ray.HasHit ? ray.Distance : maxRange;
-                    var r = Mathf.Min(dist, maxRange) * scale;
+                    var r = Mathf.Min(ray.Distance, maxRange) * scale;
                     var hx = Mathf.RoundToInt(cx + r * Mathf.Sin(rad));
-                    var gy = Mathf.RoundToInt(cy + r * Mathf.Cos(rad));
+                    var hy = Mathf.RoundToInt(cy + r * Mathf.Cos(rad));
 
-                    // Faint ray beam
-                    DrawLine(cx, cy, hx, gy, beamColor);
+                    var baseCol = EvaluateAngleGradient(ray.RelativeAngleDegrees);
+                    var haloCol = ToColor32(baseCol, 72);
+                    var coreCol = ToColor32(Color.Lerp(baseCol, Color.white, 0.22f), 255);
 
-                    // Bright hit point cloud dot
-                    if (ray.HasHit && ray.Distance >= minRange)
-                    {
-                        Color32 dotColor;
-                        if (ray.Distance < 1.2f)
-                            dotColor = new Color32(255, 85, 25, 255);   // Close: bright orange-red
-                        else if (ray.Distance < 2.6f)
-                            dotColor = new Color32(255, 185, 30, 255);  // Mid: golden amber
-                        else
-                            dotColor = new Color32(30, 235, 160, 255);  // Far: bright cyan-green
-
-                        DrawDot(hx, gy, 2, dotColor);
-                    }
+                    DrawDot(hx, hy, 3, haloCol);
+                    DrawDot(hx, hy, 1, coreCol);
                 }
             }
 
-            // Draw robot forward triangle at bottom center
+            // 6. Robot forward heading cursor at origin
             DrawTriangle(cx, cy + 10, cx - 6, cy, cx + 6, cy, robotColor);
 
             _radarTexture.SetPixels32(_radarPixels);
             _radarTexture.Apply(false);
+        }
+
+        private static Color EvaluateAngleGradient(float angleDeg)
+        {
+            var t = Mathf.Clamp01((angleDeg + 90f) / 180f);
+            if (t < 0.55f)
+            {
+                var localT = t / 0.55f;
+                return Color.Lerp(LeftOrangeRed, MidSolarAqua, localT * localT * (3f - 2f * localT));
+            }
+            else
+            {
+                var localT = (t - 0.55f) / 0.45f;
+                return Color.Lerp(MidSolarAqua, RightElectricCyan, localT);
+            }
+        }
+
+        private static Color32 ToColor32(Color c, byte alpha)
+        {
+            return new Color32(
+                (byte)Mathf.Clamp(Mathf.RoundToInt(c.r * 255f), 0, 255),
+                (byte)Mathf.Clamp(Mathf.RoundToInt(c.g * 255f), 0, 255),
+                (byte)Mathf.Clamp(Mathf.RoundToInt(c.b * 255f), 0, 255),
+                alpha);
+        }
+
+        private void DrawGradientSectorRay(int cx, int cy, float sinA, float cosA,
+            float startR, float endR, float maxR, Color gradColor, bool hasHit)
+        {
+            var steps = Mathf.CeilToInt(endR - startR);
+            if (steps <= 0) return;
+
+            for (var s = 0; s <= steps; s++)
+            {
+                var curR = startR + s;
+                var norm = Mathf.Clamp01(curR / Mathf.Max(1f, maxR));
+                var alpha = hasHit
+                    ? (byte)Mathf.RoundToInt(Mathf.Lerp(16f, 44f, norm))
+                    : (byte)Mathf.RoundToInt(Mathf.Lerp(12f, 22f, norm));
+                var x = Mathf.RoundToInt(cx + curR * sinA);
+                var y = Mathf.RoundToInt(cy + curR * cosA);
+                SetPixelSafe(x, y, ToColor32(gradColor, alpha));
+            }
         }
 
         private void DrawSemiCircleRing(int cx, int cy, float radius, Color32 color)
@@ -118,7 +179,7 @@ namespace Ethan.CQSeven.RobotSim
             var rInt = Mathf.RoundToInt(radius);
             if (rInt <= 0) return;
 
-            for (var deg = -90; deg <= 90; deg += 2)
+            for (var deg = -90f; deg <= 90f; deg += 1.2f)
             {
                 var rad = deg * Mathf.Deg2Rad;
                 var x = Mathf.RoundToInt(cx + radius * Mathf.Sin(rad));
@@ -186,7 +247,10 @@ namespace Ethan.CQSeven.RobotSim
         {
             if (_radarTexture != null)
             {
-                UnityEngine.Object.Destroy(_radarTexture);
+                if (Application.isPlaying)
+                    UnityEngine.Object.Destroy(_radarTexture);
+                else
+                    UnityEngine.Object.DestroyImmediate(_radarTexture);
                 _radarTexture = null;
             }
             _radarPixels = null;
