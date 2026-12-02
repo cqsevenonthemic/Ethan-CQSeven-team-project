@@ -1,5 +1,6 @@
 using System;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace Ethan.CQSeven.RobotSim
 {
@@ -11,10 +12,11 @@ namespace Ethan.CQSeven.RobotSim
     }
 
     /// <summary>
-    /// Smooth multi-view camera director and speed multiplier controller:
-    /// - Key V or UI button: Toggle TopDown (isometric/overview) -> ThirdPersonFollow -> FirstPerson.
+    /// Smooth multi-view camera director, trajectory layer switcher, and speed multiplier controller:
+    /// - Key V or UI button: Toggle TopDown (panoramic overview) -> ThirdPersonFollow -> FirstPerson.
+    /// - Key T or UI button: Cycle TrajectoryLayerMode (All -> ExploreOnly -> OptimalOnly).
     /// - Keys 1/2/3 or UI buttons: Switch speed 1x (0.2s), 2x (0.1s), 20x (0.01s).
-    /// - Act integration: Automatically ramps to 20x in Act 2, and steps down to 2x/1x in Act 3 replay.
+    /// - Act integration: Automatically ramps to 20x in Act 2, and steps down to 2x in Act 3 replay.
     /// </summary>
     public sealed class CameraAndSpeedController : MonoBehaviour
     {
@@ -22,6 +24,7 @@ namespace Ethan.CQSeven.RobotSim
         [SerializeField] private RobotController robot;
         [SerializeField] private DashboardUI dashboard;
         [SerializeField] private PlannerTaskDriver driver;
+        [SerializeField] private TrajectoryVisualizer trajectoryVisualizer;
 
         [Header("View Settings")]
         [SerializeField] private CameraViewMode currentView = CameraViewMode.TopDown;
@@ -38,17 +41,43 @@ namespace Ethan.CQSeven.RobotSim
         [SerializeField] private float firstPersonHeight = 0.38f;
         [SerializeField] private float firstPersonForward = 0.28f;
 
+        private static readonly Color DeepSpaceBackgroundColor = new Color(0.028f, 0.047f, 0.078f, 1f);
+
         private Quaternion _topDownRotation;
-        private bool _topDownOrthographic = true;
         private float _topDownOrthographicSize = 9.8f;
         private bool _subscribed;
+        private bool _isRestarting;
 
         public CameraViewMode CurrentView { get { return currentView; } }
 
         private void Awake()
         {
+            EnsureWindowedStartup();
             FindDependencies();
             _topDownRotation = Quaternion.Euler(topDownEuler);
+        }
+
+        private static void EnsureWindowedStartup()
+        {
+            if (Application.isEditor || Application.isBatchMode)
+                return;
+
+            var sysW = Display.main != null && Display.main.systemWidth > 0 ? Display.main.systemWidth : 1920;
+            var sysH = Display.main != null && Display.main.systemHeight > 0 ? Display.main.systemHeight : 1080;
+
+            var targetW = Mathf.Clamp(Mathf.RoundToInt(sysW * 0.83f), 1280, 1600);
+            var targetH = Mathf.RoundToInt(targetW * 9f / 16f);
+            if (targetH > sysH - 96)
+            {
+                targetH = Mathf.Max(680, sysH - 96);
+                targetW = Mathf.RoundToInt(targetH * 16f / 9f);
+            }
+
+            if (Screen.fullScreen || Screen.fullScreenMode != FullScreenMode.Windowed ||
+                Screen.width >= sysW || Screen.height >= sysH)
+            {
+                Screen.SetResolution(targetW, targetH, FullScreenMode.Windowed);
+            }
         }
 
         private void Start()
@@ -83,12 +112,13 @@ namespace Ethan.CQSeven.RobotSim
                 dashboard = FindFirstObjectByType<DashboardUI>();
             if (driver == null)
                 driver = FindFirstObjectByType<PlannerTaskDriver>();
+            if (trajectoryVisualizer == null)
+                trajectoryVisualizer = FindFirstObjectByType<TrajectoryVisualizer>();
 
             if (targetCamera != null)
             {
                 targetCamera.clearFlags = CameraClearFlags.SolidColor;
-                targetCamera.backgroundColor = new Color(0.043f, 0.067f, 0.110f, 1f);
-                _topDownOrthographic = targetCamera.orthographic;
+                targetCamera.backgroundColor = DeepSpaceBackgroundColor;
                 if (targetCamera.orthographic)
                 {
                     targetCamera.orthographicSize = 9.8f;
@@ -111,6 +141,8 @@ namespace Ethan.CQSeven.RobotSim
 
             if (driver != null)
                 driver.ActChanged += OnActChanged;
+            if (trajectoryVisualizer != null)
+                trajectoryVisualizer.LayerModeChanged += OnLayerModeChanged;
 
             _subscribed = true;
         }
@@ -121,6 +153,8 @@ namespace Ethan.CQSeven.RobotSim
 
             if (driver != null)
                 driver.ActChanged -= OnActChanged;
+            if (trajectoryVisualizer != null)
+                trajectoryVisualizer.LayerModeChanged -= OnLayerModeChanged;
 
             _subscribed = false;
         }
@@ -131,6 +165,18 @@ namespace Ethan.CQSeven.RobotSim
             if (Input.GetKeyDown(KeyCode.V))
             {
                 CycleView();
+            }
+
+            // Keyboard trajectory layer toggle: T
+            if (Input.GetKeyDown(KeyCode.T))
+            {
+                CycleTrajectoryLayer();
+            }
+
+            // Keyboard experiment restart: R
+            if (Input.GetKeyDown(KeyCode.R))
+            {
+                RestartExperiment();
             }
 
             // Keyboard speed switches: 1, 2, 3
@@ -171,7 +217,11 @@ namespace Ethan.CQSeven.RobotSim
             if (currentView == CameraViewMode.TopDown)
             {
                 targetCamera.orthographic = true;
-                targetCamera.orthographicSize = _topDownOrthographicSize;
+                var aspect = targetCamera.aspect > 0.05f ? targetCamera.aspect : (16f / 9f);
+                const float referenceAspect = 16f / 9f;
+                targetCamera.orthographicSize = aspect < referenceAspect
+                    ? _topDownOrthographicSize * (referenceAspect / aspect)
+                    : _topDownOrthographicSize;
             }
             else
             {
@@ -232,6 +282,33 @@ namespace Ethan.CQSeven.RobotSim
             UpdateDashboardLabels();
         }
 
+        public void CycleTrajectoryLayer()
+        {
+            if (trajectoryVisualizer == null)
+                trajectoryVisualizer = FindFirstObjectByType<TrajectoryVisualizer>();
+
+            if (trajectoryVisualizer != null)
+            {
+                var mode = trajectoryVisualizer.CycleLayerMode();
+                dashboard?.UpdateLayerButtonLabel(TrajectoryVisualizer.FormatLayerButtonLabel(mode));
+            }
+        }
+
+        public void RestartExperiment()
+        {
+            if (_isRestarting || Application.isBatchMode)
+                return;
+
+            _isRestarting = true;
+            var activeScene = SceneManager.GetActiveScene();
+            SceneManager.LoadScene(activeScene.name);
+        }
+
+        private void OnLayerModeChanged(TrajectoryLayerMode mode)
+        {
+            dashboard?.UpdateLayerButtonLabel(TrajectoryVisualizer.FormatLayerButtonLabel(mode));
+        }
+
         public void SetSpeed(float multiplier)
         {
             if (robot != null)
@@ -266,6 +343,9 @@ namespace Ethan.CQSeven.RobotSim
                 default: viewLabel = "俯视"; break;
             }
             dashboard.UpdateViewButtonLabel(viewLabel);
+
+            var currentLayer = trajectoryVisualizer != null ? trajectoryVisualizer.CurrentLayerMode : TrajectoryLayerMode.All;
+            dashboard.UpdateLayerButtonLabel(TrajectoryVisualizer.FormatLayerButtonLabel(currentLayer));
         }
     }
 }

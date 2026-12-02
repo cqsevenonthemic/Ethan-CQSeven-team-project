@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.UI;
 
 namespace Ethan.CQSeven.RobotSim
 {
@@ -9,11 +10,17 @@ namespace Ethan.CQSeven.RobotSim
     {
         [SerializeField] private float wallHeight = 1.0f;
         [SerializeField] private float wallThickness = 0.08f;
-        [SerializeField] private Color wallColor = new Color(0.18f, 0.22f, 0.28f);
-        [SerializeField] private Color unexploredColor = new Color(0.22f, 0.28f, 0.34f);
-        [SerializeField] private Color exploredColor = new Color(0.24f, 0.42f, 0.58f, 1f);
-        [SerializeField] private Color destinationColor = new Color(0.96f, 0.73f, 0.18f);
-        [SerializeField] private Color secondDestinationColor = new Color(0.28f, 0.82f, 0.58f);
+        [SerializeField] private Color wallColor = new Color(0.24f, 0.31f, 0.39f, 1f);
+        [SerializeField] private Color unexploredColor = new Color(0.08f, 0.13f, 0.20f, 1f);
+        [SerializeField] private Color exploredColor = new Color(0.14f, 0.29f, 0.44f, 1f);
+        [SerializeField] private Color destinationColor = new Color(1.00f, 0.75f, 0.23f, 1f);
+        [SerializeField] private Color secondDestinationColor = new Color(0.17f, 0.91f, 0.53f, 1f);
+
+        private static readonly Color DeepSpaceWallColor = new Color(0.24f, 0.31f, 0.39f, 1f);
+        private static readonly Color DeepSpaceUnexploredColor = new Color(0.08f, 0.13f, 0.20f, 1f);
+        private static readonly Color DeepSpaceExploredColor = new Color(0.14f, 0.29f, 0.44f, 1f);
+        private static readonly Color DeepSpaceDestAColor = new Color(1.00f, 0.75f, 0.23f, 1f);
+        private static readonly Color DeepSpaceDestBColor = new Color(0.17f, 0.91f, 0.53f, 1f);
 
         private readonly byte[,] _seenWalls = new byte[MazeLayout.Height, MazeLayout.Width];
         private readonly byte[,] _knownWalls = new byte[MazeLayout.Height, MazeLayout.Width];
@@ -26,6 +33,7 @@ namespace Ethan.CQSeven.RobotSim
         private Material _exploredMaterial;
         private Material _destinationMaterial;
         private Material _secondDestinationMaterial;
+        private readonly List<Transform> _destPerspectiveBillboards = new List<Transform>(2);
         private bool _built;
 
         public int Width { get { return MazeLayout.Width; } }
@@ -202,8 +210,33 @@ namespace Ethan.CQSeven.RobotSim
                 masks[cell.y, cell.x] &= (byte)~direction;
         }
 
+        private void LateUpdate()
+        {
+            if (_destPerspectiveBillboards.Count == 0)
+                return;
+
+            var cam = Camera.main;
+            var isPerspective = cam != null && !cam.orthographic;
+            for (var i = 0; i < _destPerspectiveBillboards.Count; i++)
+            {
+                var bb = _destPerspectiveBillboards[i];
+                if (bb == null) continue;
+                if (bb.gameObject.activeSelf != isPerspective)
+                    bb.gameObject.SetActive(isPerspective);
+                if (isPerspective)
+                {
+                    var fwd = cam.transform.forward;
+                    fwd.y = 0f;
+                    if (fwd.sqrMagnitude < 0.0001f)
+                        fwd = Vector3.forward;
+                    bb.rotation = Quaternion.LookRotation(fwd.normalized, Vector3.up);
+                }
+            }
+        }
+
         private void OnDestroy()
         {
+            _destPerspectiveBillboards.Clear();
             if (_geometryRoot != null)
                 DestroyRuntimeObject(_geometryRoot.gameObject);
             DestroyRuntimeMaterial(_wallMaterial);
@@ -261,6 +294,10 @@ namespace Ethan.CQSeven.RobotSim
                         new Vector3(wallThickness, wallHeight, CellSize));
             }
 
+            var labelFont = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf")
+                ?? Resources.GetBuiltinResource<Font>("Arial.ttf")
+                ?? Font.CreateDynamicFontFromOSFont("Arial", 22);
+
             for (var i = 0; i < MazeLayout.DestinationCount; i++)
             {
                 var cell = MazeLayout.GetDestination(i);
@@ -268,8 +305,110 @@ namespace Ethan.CQSeven.RobotSim
                 CreatePrimitive("Destination_" + (i + 1), PrimitiveType.Cube,
                     new Vector3((cell.x + 0.5f) * CellSize, 0.022f, (cell.y + 0.5f) * CellSize),
                     new Vector3(CellSize * 0.68f, 0.025f, CellSize * 0.68f), colorMaterial, false);
+
+                var role = i == 0 ? ProtocolConstants.Roles.QuYuan : ProtocolConstants.Roles.ZhaoJun;
+                var destTitle = MazeLayout.GetDestinationDisplayName(role);
+                var accent = i == 0 ? DeepSpaceDestAColor : DeepSpaceDestBColor;
+                BuildDestinationWorldLabels(cell, destTitle, accent, labelFont);
             }
+            Physics.SyncTransforms();
             _built = true;
+        }
+
+        private void BuildDestinationWorldLabels(Vector2Int cell, string title, Color accent, Font font)
+        {
+            if (string.IsNullOrEmpty(title) || _geometryRoot == null)
+                return;
+
+            var cx = (cell.x + 0.5f) * CellSize;
+            var cz = (cell.y + 0.5f) * CellSize;
+
+            // 1. Flat floor plaque on destination pad
+            var floorGo = new GameObject("DestFloorLabel_" + cell.x + "_" + cell.y);
+            floorGo.transform.SetParent(_geometryRoot, false);
+            floorGo.transform.position = new Vector3(cx, 0.036f, cz);
+            floorGo.transform.rotation = Quaternion.Euler(90f, 0f, 0f);
+            floorGo.transform.localScale = Vector3.one * (0.64f * CellSize / 160f);
+
+            var floorCanvas = floorGo.AddComponent<Canvas>();
+            floorCanvas.renderMode = RenderMode.WorldSpace;
+            floorCanvas.sortingOrder = 3;
+            floorGo.GetComponent<RectTransform>().sizeDelta = new Vector2(160f, 44f);
+
+            var floorBgGo = new GameObject("Bg");
+            floorBgGo.transform.SetParent(floorGo.transform, false);
+            var floorBgRt = floorBgGo.AddComponent<RectTransform>();
+            floorBgRt.anchorMin = Vector2.zero;
+            floorBgRt.anchorMax = Vector2.one;
+            floorBgRt.offsetMin = Vector2.zero;
+            floorBgRt.offsetMax = Vector2.zero;
+            var floorBgImg = floorBgGo.AddComponent<Image>();
+            floorBgImg.color = new Color(0.03f, 0.06f, 0.11f, 0.82f);
+            floorBgImg.raycastTarget = false;
+
+            var floorTxtGo = new GameObject("Text");
+            floorTxtGo.transform.SetParent(floorBgGo.transform, false);
+            var floorTxtRt = floorTxtGo.AddComponent<RectTransform>();
+            floorTxtRt.anchorMin = Vector2.zero;
+            floorTxtRt.anchorMax = Vector2.one;
+            floorTxtRt.offsetMin = Vector2.zero;
+            floorTxtRt.offsetMax = Vector2.zero;
+            var floorTxt = floorTxtGo.AddComponent<Text>();
+            floorTxt.font = font;
+            floorTxt.text = title;
+            floorTxt.fontSize = 21;
+            floorTxt.fontStyle = FontStyle.Bold;
+            floorTxt.alignment = TextAnchor.MiddleCenter;
+            floorTxt.color = accent;
+            floorTxt.horizontalOverflow = HorizontalWrapMode.Overflow;
+            floorTxt.verticalOverflow = VerticalWrapMode.Overflow;
+            floorTxt.raycastTarget = false;
+
+            // 2. Perspective signpost above walls when viewing in 3D Follow / FirstPerson
+            var bbGo = new GameObject("DestPerspectiveSign_" + cell.x + "_" + cell.y);
+            bbGo.transform.SetParent(_geometryRoot, false);
+            bbGo.transform.position = new Vector3(cx, 1.18f, cz);
+            bbGo.transform.localScale = Vector3.one * 0.0028f;
+
+            var bbCanvas = bbGo.AddComponent<Canvas>();
+            bbCanvas.renderMode = RenderMode.WorldSpace;
+            bbCanvas.sortingOrder = 5;
+            bbGo.GetComponent<RectTransform>().sizeDelta = new Vector2(174f, 44f);
+
+            var bbBgGo = new GameObject("SignBg");
+            bbBgGo.transform.SetParent(bbGo.transform, false);
+            var bbBgRt = bbBgGo.AddComponent<RectTransform>();
+            bbBgRt.anchorMin = Vector2.zero;
+            bbBgRt.anchorMax = Vector2.one;
+            bbBgRt.offsetMin = Vector2.zero;
+            bbBgRt.offsetMax = Vector2.zero;
+            var bbBgImg = bbBgGo.AddComponent<Image>();
+            bbBgImg.color = new Color(0.04f, 0.07f, 0.13f, 0.90f);
+            bbBgImg.raycastTarget = false;
+            var bbOutline = bbBgGo.AddComponent<Outline>();
+            bbOutline.effectColor = accent;
+            bbOutline.effectDistance = new Vector2(2.5f, -2.5f);
+
+            var bbTxtGo = new GameObject("Text");
+            bbTxtGo.transform.SetParent(bbBgGo.transform, false);
+            var bbTxtRt = bbTxtGo.AddComponent<RectTransform>();
+            bbTxtRt.anchorMin = Vector2.zero;
+            bbTxtRt.anchorMax = Vector2.one;
+            bbTxtRt.offsetMin = Vector2.zero;
+            bbTxtRt.offsetMax = Vector2.zero;
+            var bbTxt = bbTxtGo.AddComponent<Text>();
+            bbTxt.font = font;
+            bbTxt.text = "⚑ " + title;
+            bbTxt.fontSize = 21;
+            bbTxt.fontStyle = FontStyle.Bold;
+            bbTxt.alignment = TextAnchor.MiddleCenter;
+            bbTxt.color = accent;
+            bbTxt.horizontalOverflow = HorizontalWrapMode.Overflow;
+            bbTxt.verticalOverflow = VerticalWrapMode.Overflow;
+            bbTxt.raycastTarget = false;
+
+            bbGo.SetActive(false);
+            _destPerspectiveBillboards.Add(bbGo.transform);
         }
 
         private GameObject CreateWall(string objectName, Vector3 position, Vector3 scale)
@@ -298,19 +437,33 @@ namespace Ethan.CQSeven.RobotSim
 
         private void CreateMaterials()
         {
-            _wallMaterial = NewMaterial("Maze_Wall", wallColor);
-            _unexploredMaterial = NewMaterial("Maze_Unexplored", unexploredColor);
-            _exploredMaterial = NewMaterial("Maze_Explored", exploredColor);
-            _destinationMaterial = NewMaterial("Maze_Destination_A", destinationColor);
-            _secondDestinationMaterial = NewMaterial("Maze_Destination_B", secondDestinationColor);
+            // Enforce unified deep-space digital twin contrast without modifying Main.unity
+            wallColor = DeepSpaceWallColor;
+            unexploredColor = DeepSpaceUnexploredColor;
+            exploredColor = DeepSpaceExploredColor;
+            destinationColor = DeepSpaceDestAColor;
+            secondDestinationColor = DeepSpaceDestBColor;
+
+            _wallMaterial = NewMaterial("Maze_Wall", wallColor, 0.28f, false);
+            _unexploredMaterial = NewMaterial("Maze_Unexplored", unexploredColor, 0.12f, false);
+            _exploredMaterial = NewMaterial("Maze_Explored", exploredColor, 0.22f, false);
+            _destinationMaterial = NewMaterial("Maze_Destination_A", destinationColor, 0.45f, true);
+            _secondDestinationMaterial = NewMaterial("Maze_Destination_B", secondDestinationColor, 0.45f, true);
         }
 
-        private static Material NewMaterial(string materialName, Color color)
+        private static Material NewMaterial(string materialName, Color color, float smoothness, bool emissive)
         {
             var shader = Shader.Find("Standard");
             if (shader == null)
                 shader = Shader.Find("Unlit/Color");
             var material = new Material(shader) { name = materialName, color = color };
+            if (material.HasProperty("_Glossiness"))
+                material.SetFloat("_Glossiness", smoothness);
+            if (emissive && material.HasProperty("_EmissionColor"))
+            {
+                material.EnableKeyword("_EMISSION");
+                material.SetColor("_EmissionColor", color * 0.32f);
+            }
             return material;
         }
 

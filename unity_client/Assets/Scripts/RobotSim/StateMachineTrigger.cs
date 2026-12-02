@@ -5,6 +5,7 @@ using System.IO;
 using System.Text;
 using Newtonsoft.Json;
 using UnityEngine;
+using UnityEngine.UI;
 
 namespace Ethan.CQSeven.RobotSim
 {
@@ -38,16 +39,36 @@ namespace Ethan.CQSeven.RobotSim
         public event Action<StationRuntimeState> RecognitionCompleted;
         public event Action<SlotSwitchEvent> SlotSwitched;
         public event Action<DeliveryValidationEvent> DeliveryValidated;
+        public event Action SlotsStateChanged;
         public event Action<string> StatusChanged;
         public event Action<bool, string> InitializationCompleted;
         public event Action<string> ReplayCarryStateUpdated;
+        public event Action<string, bool, bool> ReplaySlotsVisualStateChanged;
         public event Action<ReplayAuditEventDto> ReplayEventLogged;
 
         private string _replayCarrySlot;
         private readonly Dictionary<string, GameObject> _replayStands = new Dictionary<string, GameObject>();
+        private readonly List<Material> _replayStandMaterials = new List<Material>();
         private readonly Dictionary<string, Vector2Int> _replayStationCells = new Dictionary<string, Vector2Int>();
         private readonly Dictionary<string, bool> _replayDelivered = new Dictionary<string, bool>();
         private readonly List<ReplayAuditEventDto> _replayAuditEvents = new List<ReplayAuditEventDto>();
+
+        private sealed class StationWorldVisual
+        {
+            public string SlotId;
+            public GameObject Root;
+            public Outline FloorOutline;
+            public Image FloorStateBadgeBg;
+            public Text FloorStateBadgeText;
+            public GameObject PerspectiveBeaconRoot;
+            public Transform PerspectiveBillboard;
+            public Outline BeaconOutline;
+            public LineRenderer GuideBeam;
+        }
+
+        private readonly List<StationWorldVisual> _worldVisuals = new List<StationWorldVisual>(2);
+        private readonly List<Texture2D> _worldTextures = new List<Texture2D>(2);
+        private readonly List<Material> _worldMaterials = new List<Material>(2);
 
         public List<ReplayAuditEventDto> ReplayAuditEvents { get { return _replayAuditEvents; } }
 
@@ -87,18 +108,39 @@ namespace Ethan.CQSeven.RobotSim
             }
         }
 
+        private void LateUpdate()
+        {
+            if (_worldVisuals.Count == 0)
+                return;
+
+            var cam = Camera.main;
+            var isPerspective = cam != null && !cam.orthographic;
+            for (var i = 0; i < _worldVisuals.Count; i++)
+            {
+                var v = _worldVisuals[i];
+                if (v == null || v.PerspectiveBeaconRoot == null)
+                    continue;
+                if (v.PerspectiveBeaconRoot.activeSelf != isPerspective)
+                    v.PerspectiveBeaconRoot.SetActive(isPerspective);
+                if (isPerspective && v.PerspectiveBillboard != null)
+                {
+                    var fwd = cam.transform.forward;
+                    fwd.y = 0f;
+                    if (fwd.sqrMagnitude < 0.0001f)
+                        fwd = Vector3.forward;
+                    v.PerspectiveBillboard.rotation = Quaternion.LookRotation(fwd.normalized, Vector3.up);
+                }
+            }
+        }
+
         private void OnDestroy()
         {
             if (plannerClient != null)
                 plannerClient.InitialModeResolved -= OnInitialModeResolved;
             if (robot != null && _runtimeEventsSubscribed)
                 robot.PoseChanged -= OnPoseChanged;
-            foreach (var kvp in _replayStands)
-            {
-                if (kvp.Value != null)
-                    Destroy(kvp.Value);
-            }
-            _replayStands.Clear();
+            ClearReplayStands();
+            ClearStationWorldVisuals();
         }
 
         /// <summary>
@@ -323,6 +365,9 @@ namespace Ethan.CQSeven.RobotSim
                 SlotSwitched?.Invoke(detail);
                 SetStatus("Planner switched carried slot at (" + currentCell.x + "," + currentCell.y + ").");
             }
+
+            SlotsStateChanged?.Invoke();
+            RefreshAct1WorldVisuals();
         }
 
         private void OnInitialModeResolved(PlannerClientMode mode)
@@ -363,6 +408,7 @@ namespace Ethan.CQSeven.RobotSim
                 ValidateConfig(config, mode == PlannerClientMode.Mock);
                 AddStation(ProtocolConstants.SlotIds.S1, config.s1);
                 AddStation(ProtocolConstants.SlotIds.S2, config.s2);
+                BuildStationWorldVisuals();
                 _initialPose = robot.CurrentPose;
                 _isReady = true;
                 robot.PoseChanged += OnPoseChanged;
@@ -516,6 +562,7 @@ namespace Ethan.CQSeven.RobotSim
                 recognition_id = station.RecognitionId
             });
             RecognitionCompleted?.Invoke(station);
+            RefreshAct1WorldVisuals();
             SetStatus("Recognized " + station.SlotId + " as " + station.PredictedRole + " (" +
                       station.Confidence.ToString("P1") + ").");
             _recognitionsInFlight--;
@@ -581,6 +628,7 @@ namespace Ethan.CQSeven.RobotSim
                 station.State = ProtocolConstants.SlotStates.Delivered;
                 station.IsVerified = true;
                 CarrySlot = null;
+                RefreshAct1WorldVisuals();
                 DeliveryValidated?.Invoke(new DeliveryValidationEvent(station.SlotId, cell, true, null));
                 SetStatus(station.SlotId + " accepted at its local destination.");
                 return;
@@ -704,12 +752,13 @@ namespace Ethan.CQSeven.RobotSim
 
                 if (_replayStands.TryGetValue(s.SlotId, out var stand) && stand != null)
                 {
-                    stand.transform.position = new Vector3((cell.x + 0.5f) * MazeLayout.CellSize, 0.22f, (cell.y + 0.5f) * MazeLayout.CellSize);
+                    stand.transform.position = GetReplayStandWorldPos(cell, false);
                     stand.SetActive(true);
                 }
             }
 
             ReplayCarryStateUpdated?.Invoke("复盘携带: 未携带人物");
+            NotifyReplaySlotsVisualState();
         }
 
         public void StepReplayStationVisuals(Vector2Int currentCell, bool isSwitchStep)
@@ -749,7 +798,7 @@ namespace Ethan.CQSeven.RobotSim
                     _replayStationCells[oldSlot] = currentCell;
                     if (_replayStands.TryGetValue(oldSlot, out var oldStand) && oldStand != null)
                     {
-                        oldStand.transform.position = new Vector3((currentCell.x + 0.5f) * MazeLayout.CellSize, 0.22f, (currentCell.y + 0.5f) * MazeLayout.CellSize);
+                        oldStand.transform.position = GetReplayStandWorldPos(currentCell, false);
                         oldStand.SetActive(true);
                     }
 
@@ -775,7 +824,7 @@ namespace Ethan.CQSeven.RobotSim
                         _replayStationCells[stationAtCell] = currentCell;
                         if (_replayStands.TryGetValue(stationAtCell, out var dStand) && dStand != null)
                         {
-                            dStand.transform.position = new Vector3((currentCell.x + 0.5f) * MazeLayout.CellSize, 0.22f, (currentCell.y + 0.5f) * MazeLayout.CellSize);
+                            dStand.transform.position = GetReplayStandWorldPos(currentCell, true);
                             dStand.SetActive(true);
                         }
                         _replayCarrySlot = null;
@@ -814,7 +863,7 @@ namespace Ethan.CQSeven.RobotSim
                         _replayStationCells[deliveredSlot] = currentCell;
                         if (_replayStands.TryGetValue(deliveredSlot, out var stand) && stand != null)
                         {
-                            stand.transform.position = new Vector3((currentCell.x + 0.5f) * MazeLayout.CellSize, 0.22f, (currentCell.y + 0.5f) * MazeLayout.CellSize);
+                            stand.transform.position = GetReplayStandWorldPos(currentCell, true);
                             stand.SetActive(true);
                         }
                         _replayCarrySlot = null;
@@ -898,6 +947,8 @@ namespace Ethan.CQSeven.RobotSim
             {
                 ReplayCarryStateUpdated?.Invoke("复盘携带: 未携带人物");
             }
+
+            NotifyReplaySlotsVisualState();
         }
 
         public bool ValidateAllStationsDelivered(out string failureReason)
@@ -1003,11 +1054,12 @@ namespace Ethan.CQSeven.RobotSim
                 for (var i = 0; i < _stations.Count; i++)
                 {
                     var s = _stations[i];
+                    _replayDelivered[s.SlotId] = true;
                     var role = GetStationRole(s.SlotId);
                     var dest = GetDestinationForRole(role);
                     if (dest.x >= 0 && _replayStands.TryGetValue(s.SlotId, out var stand) && stand != null)
                     {
-                        stand.transform.position = new Vector3((dest.x + 0.5f) * MazeLayout.CellSize, 0.22f, (dest.y + 0.5f) * MazeLayout.CellSize);
+                        stand.transform.position = GetReplayStandWorldPos(dest, true);
                         stand.SetActive(true);
                     }
                 }
@@ -1025,9 +1077,27 @@ namespace Ethan.CQSeven.RobotSim
                 _replayDelivered.Clear();
                 ReplayCarryStateUpdated?.Invoke("复盘携带: 未携带人物 (复盘未通过)");
             }
+
+            NotifyReplaySlotsVisualState();
         }
 
-        private void InitReplayStands()
+        private void NotifyReplaySlotsVisualState()
+        {
+            var s1Delivered = _replayDelivered.TryGetValue(ProtocolConstants.SlotIds.S1, out var d1) && d1;
+            var s2Delivered = _replayDelivered.TryGetValue(ProtocolConstants.SlotIds.S2, out var d2) && d2;
+            ReplaySlotsVisualStateChanged?.Invoke(_replayCarrySlot, s1Delivered, s2Delivered);
+            RefreshReplayWorldVisuals(_replayCarrySlot, s1Delivered, s2Delivered);
+        }
+
+        private static Vector3 GetReplayStandWorldPos(Vector2Int cell, bool isDeliveredAtDest)
+        {
+            if (isDeliveredAtDest)
+                return new Vector3((cell.x + 0.5f) * MazeLayout.CellSize, 0.14f, (cell.y + 0.5f) * MazeLayout.CellSize);
+            // Offset slightly toward top-right corner of station cell so floor portrait face stays 100% visible
+            return new Vector3((cell.x + 0.78f) * MazeLayout.CellSize, 0.12f, (cell.y + 0.78f) * MazeLayout.CellSize);
+        }
+
+        private void ClearReplayStands()
         {
             foreach (var kvp in _replayStands)
             {
@@ -1035,6 +1105,17 @@ namespace Ethan.CQSeven.RobotSim
                     Destroy(kvp.Value);
             }
             _replayStands.Clear();
+            for (var i = 0; i < _replayStandMaterials.Count; i++)
+            {
+                if (_replayStandMaterials[i] != null)
+                    Destroy(_replayStandMaterials[i]);
+            }
+            _replayStandMaterials.Clear();
+        }
+
+        private void InitReplayStands()
+        {
+            ClearReplayStands();
 
             var shader = Shader.Find("Standard") ?? Shader.Find("Sprites/Default");
 
@@ -1045,9 +1126,12 @@ namespace Ethan.CQSeven.RobotSim
                 stand.name = "ReplayStand_" + station.SlotId;
                 var col = stand.GetComponent<Collider>();
                 if (col != null)
+                {
+                    col.enabled = false;
                     Destroy(col);
+                }
 
-                stand.transform.localScale = new Vector3(0.38f, 0.22f, 0.38f);
+                stand.transform.localScale = new Vector3(0.18f, 0.12f, 0.18f);
 
                 var renderer = stand.GetComponent<Renderer>();
                 if (renderer != null && shader != null)
@@ -1055,21 +1139,367 @@ namespace Ethan.CQSeven.RobotSim
                     var mat = new Material(shader);
                     var role = GetStationRole(station.SlotId);
                     if (role == ProtocolConstants.Roles.QuYuan)
-                    {
-                        mat.color = new Color(1.0f, 0.65f, 0.15f, 1f);
-                    }
+                        mat.color = new Color(1.0f, 0.75f, 0.23f, 1f);
                     else if (role == ProtocolConstants.Roles.ZhaoJun)
-                    {
-                        mat.color = new Color(0.2f, 0.88f, 0.6f, 1f);
-                    }
+                        mat.color = new Color(0.17f, 0.91f, 0.53f, 1f);
                     else
-                    {
-                        mat.color = i == 0 ? new Color(1.0f, 0.65f, 0.15f, 1f) : new Color(0.2f, 0.88f, 0.6f, 1f);
-                    }
-                    renderer.material = mat;
+                        mat.color = i == 0 ? new Color(1.0f, 0.75f, 0.23f, 1f) : new Color(0.17f, 0.91f, 0.53f, 1f);
+                    renderer.sharedMaterial = mat;
+                    _replayStandMaterials.Add(mat);
                 }
 
                 _replayStands[station.SlotId] = stand;
+            }
+        }
+
+        // ======================= 3D FLOOR PORTRAITS & PERSPECTIVE BEACONS =======================
+
+        private void ClearStationWorldVisuals()
+        {
+            for (var i = 0; i < _worldVisuals.Count; i++)
+            {
+                if (_worldVisuals[i]?.Root != null)
+                    Destroy(_worldVisuals[i].Root);
+            }
+            _worldVisuals.Clear();
+
+            for (var i = 0; i < _worldTextures.Count; i++)
+            {
+                if (_worldTextures[i] != null)
+                    Destroy(_worldTextures[i]);
+            }
+            _worldTextures.Clear();
+
+            for (var i = 0; i < _worldMaterials.Count; i++)
+            {
+                if (_worldMaterials[i] != null)
+                    Destroy(_worldMaterials[i]);
+            }
+            _worldMaterials.Clear();
+        }
+
+        private void BuildStationWorldVisuals()
+        {
+            ClearStationWorldVisuals();
+
+            var font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf")
+                ?? Resources.GetBuiltinResource<Font>("Arial.ttf")
+                ?? Font.CreateDynamicFontFromOSFont("Arial", 24);
+            var beamShader = Shader.Find("Sprites/Default") ?? Shader.Find("Standard");
+
+            for (var i = 0; i < _stations.Count; i++)
+            {
+                var station = _stations[i];
+                if (station == null) continue;
+
+                Texture2D portraitTex = null;
+                if (!string.IsNullOrWhiteSpace(station.ImagePath) &&
+                    TryReadImageBytes(station.ImagePath, out var bytes, out _) &&
+                    bytes != null && bytes.Length > 0)
+                {
+                    var tex = new Texture2D(2, 2, TextureFormat.RGB24, false);
+                    if (tex.LoadImage(bytes))
+                    {
+                        tex.wrapMode = TextureWrapMode.Clamp;
+                        tex.filterMode = FilterMode.Bilinear;
+                        portraitTex = tex;
+                        _worldTextures.Add(tex);
+                    }
+                    else
+                    {
+                        Destroy(tex);
+                    }
+                }
+
+                var cell = station.Cell;
+                var truthRole = _truthRoles.TryGetValue(station.SlotId, out var r) ? r : string.Empty;
+                var displayName = ProtocolConstants.Roles.ToDisplayName(truthRole, station.SlotId);
+                var coordLabel = displayName + " (" + cell.x + "," + cell.y + ")";
+
+                var cx = (cell.x + 0.5f) * MazeLayout.CellSize;
+                var cz = (cell.y + 0.5f) * MazeLayout.CellSize;
+                var isOnDestPad = (robot != null && robot.Map != null) &&
+                                  (cell == robot.Map.FirstDestination || cell == robot.Map.SecondDestination);
+                var floorY = isOnDestPad ? 0.037f : 0.021f;
+
+                var rootGo = new GameObject("StationWorldVisual_" + station.SlotId);
+                rootGo.transform.SetParent(transform, false);
+                rootGo.transform.position = new Vector3(cx, 0f, cz);
+
+                var visual = new StationWorldVisual
+                {
+                    SlotId = station.SlotId,
+                    Root = rootGo
+                };
+
+                // 1. Flat Floor World-Space Canvas (0.86m x 0.86m inside 1.0m cell)
+                var floorCanvasGo = new GameObject("FloorPortraitCanvas");
+                floorCanvasGo.transform.SetParent(rootGo.transform, false);
+                floorCanvasGo.transform.localPosition = new Vector3(0f, floorY, 0f);
+                floorCanvasGo.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
+                floorCanvasGo.transform.localScale = Vector3.one * (0.86f * MazeLayout.CellSize / 200f);
+
+                var floorCanvas = floorCanvasGo.AddComponent<Canvas>();
+                floorCanvas.renderMode = RenderMode.WorldSpace;
+                floorCanvas.sortingOrder = 4;
+                var floorRt = floorCanvasGo.GetComponent<RectTransform>();
+                floorRt.sizeDelta = new Vector2(200f, 200f);
+
+                var cardBgGo = new GameObject("CardFrame");
+                cardBgGo.transform.SetParent(floorCanvasGo.transform, false);
+                var cardBgRt = cardBgGo.AddComponent<RectTransform>();
+                cardBgRt.anchorMin = Vector2.zero;
+                cardBgRt.anchorMax = Vector2.one;
+                cardBgRt.offsetMin = Vector2.zero;
+                cardBgRt.offsetMax = Vector2.zero;
+                var cardBgImg = cardBgGo.AddComponent<Image>();
+                cardBgImg.color = new Color(0.035f, 0.060f, 0.105f, 0.96f);
+                cardBgImg.raycastTarget = false;
+                visual.FloorOutline = cardBgGo.AddComponent<Outline>();
+                visual.FloorOutline.effectDistance = new Vector2(4f, -4f);
+
+                if (portraitTex != null)
+                {
+                    var photoGo = new GameObject("PortraitImage");
+                    photoGo.transform.SetParent(cardBgGo.transform, false);
+                    var photoRt = photoGo.AddComponent<RectTransform>();
+                    photoRt.anchorMin = Vector2.zero;
+                    photoRt.anchorMax = Vector2.one;
+                    photoRt.offsetMin = new Vector2(6f, 6f);
+                    photoRt.offsetMax = new Vector2(-6f, -6f);
+                    var raw = photoGo.AddComponent<RawImage>();
+                    raw.texture = portraitTex;
+                    raw.raycastTarget = false;
+                }
+
+                // Top-left slot pill (s1 / s2)
+                var slotPillGo = new GameObject("SlotPill");
+                slotPillGo.transform.SetParent(cardBgGo.transform, false);
+                var slotPillRt = slotPillGo.AddComponent<RectTransform>();
+                slotPillRt.anchorMin = new Vector2(0f, 1f);
+                slotPillRt.anchorMax = new Vector2(0f, 1f);
+                slotPillRt.pivot = new Vector2(0f, 1f);
+                slotPillRt.anchoredPosition = new Vector2(8f, -8f);
+                slotPillRt.sizeDelta = new Vector2(42f, 26f);
+                var slotPillImg = slotPillGo.AddComponent<Image>();
+                slotPillImg.color = new Color(0.04f, 0.09f, 0.16f, 0.88f);
+                slotPillImg.raycastTarget = false;
+                CreateWorldText(slotPillGo.transform, font, station.SlotId, 18, new Color(0.35f, 0.92f, 1f, 1f));
+
+                // Top-right state badge
+                var statePillGo = new GameObject("StatePill");
+                statePillGo.transform.SetParent(cardBgGo.transform, false);
+                var statePillRt = statePillGo.AddComponent<RectTransform>();
+                statePillRt.anchorMin = new Vector2(1f, 1f);
+                statePillRt.anchorMax = new Vector2(1f, 1f);
+                statePillRt.pivot = new Vector2(1f, 1f);
+                statePillRt.anchoredPosition = new Vector2(-8f, -8f);
+                statePillRt.sizeDelta = new Vector2(76f, 26f);
+                visual.FloorStateBadgeBg = statePillGo.AddComponent<Image>();
+                visual.FloorStateBadgeBg.raycastTarget = false;
+                visual.FloorStateBadgeText = CreateWorldText(statePillGo.transform, font, "待识别", 16, Color.white);
+
+                // Bottom name + coordinate strip
+                var bottomStripGo = new GameObject("CoordStrip");
+                bottomStripGo.transform.SetParent(cardBgGo.transform, false);
+                var bottomStripRt = bottomStripGo.AddComponent<RectTransform>();
+                bottomStripRt.anchorMin = new Vector2(0f, 0f);
+                bottomStripRt.anchorMax = new Vector2(1f, 0f);
+                bottomStripRt.pivot = new Vector2(0.5f, 0f);
+                bottomStripRt.anchoredPosition = new Vector2(0f, 6f);
+                bottomStripRt.sizeDelta = new Vector2(-12f, 38f);
+                var bottomStripImg = bottomStripGo.AddComponent<Image>();
+                bottomStripImg.color = new Color(0.02f, 0.05f, 0.10f, 0.86f);
+                bottomStripImg.raycastTarget = false;
+                CreateWorldText(bottomStripGo.transform, font, coordLabel, 22, Color.white);
+
+                // 2. 3D Perspective Floating Signpost (visible in ThirdPersonFollow & FirstPerson above 1.0m walls)
+                var beaconRoot = new GameObject("PerspectiveBeacon");
+                beaconRoot.transform.SetParent(rootGo.transform, false);
+                visual.PerspectiveBeaconRoot = beaconRoot;
+
+                if (beamShader != null)
+                {
+                    var beamGo = new GameObject("GuideBeam");
+                    beamGo.transform.SetParent(beaconRoot.transform, false);
+                    var line = beamGo.AddComponent<LineRenderer>();
+                    line.useWorldSpace = false;
+                    line.positionCount = 2;
+                    line.SetPosition(0, new Vector3(0f, floorY + 0.01f, 0f));
+                    line.SetPosition(1, new Vector3(0f, 1.05f, 0f));
+                    line.startWidth = 0.016f;
+                    line.endWidth = 0.008f;
+                    var beamMat = new Material(beamShader) { color = new Color(0.22f, 0.91f, 1f, 0.55f) };
+                    _worldMaterials.Add(beamMat);
+                    line.sharedMaterial = beamMat;
+                    visual.GuideBeam = line;
+                }
+
+                var bbGo = new GameObject("BillboardCanvas");
+                bbGo.transform.SetParent(beaconRoot.transform, false);
+                bbGo.transform.localPosition = new Vector3(0f, 1.32f, 0f);
+                bbGo.transform.localScale = Vector3.one * 0.0026f;
+                visual.PerspectiveBillboard = bbGo.transform;
+
+                var bbCanvas = bbGo.AddComponent<Canvas>();
+                bbCanvas.renderMode = RenderMode.WorldSpace;
+                bbCanvas.sortingOrder = 6;
+                var bbRt = bbGo.GetComponent<RectTransform>();
+                bbRt.sizeDelta = new Vector2(176f, 206f);
+
+                var bbBgGo = new GameObject("BeaconCard");
+                bbBgGo.transform.SetParent(bbGo.transform, false);
+                var bbBgRt = bbBgGo.AddComponent<RectTransform>();
+                bbBgRt.anchorMin = Vector2.zero;
+                bbBgRt.anchorMax = Vector2.one;
+                bbBgRt.offsetMin = Vector2.zero;
+                bbBgRt.offsetMax = Vector2.zero;
+                var bbBgImg = bbBgGo.AddComponent<Image>();
+                bbBgImg.color = new Color(0.04f, 0.07f, 0.13f, 0.92f);
+                bbBgImg.raycastTarget = false;
+                visual.BeaconOutline = bbBgGo.AddComponent<Outline>();
+                visual.BeaconOutline.effectDistance = new Vector2(3.5f, -3.5f);
+
+                if (portraitTex != null)
+                {
+                    var bbPhotoGo = new GameObject("BeaconPortrait");
+                    bbPhotoGo.transform.SetParent(bbBgGo.transform, false);
+                    var bbPhotoRt = bbPhotoGo.AddComponent<RectTransform>();
+                    bbPhotoRt.anchorMin = new Vector2(0.5f, 1f);
+                    bbPhotoRt.anchorMax = new Vector2(0.5f, 1f);
+                    bbPhotoRt.pivot = new Vector2(0.5f, 1f);
+                    bbPhotoRt.anchoredPosition = new Vector2(0f, -8f);
+                    bbPhotoRt.sizeDelta = new Vector2(156f, 150f);
+                    var bbRaw = bbPhotoGo.AddComponent<RawImage>();
+                    bbRaw.texture = portraitTex;
+                    bbRaw.raycastTarget = false;
+                }
+
+                var bbLabelGo = new GameObject("BeaconLabel");
+                bbLabelGo.transform.SetParent(bbBgGo.transform, false);
+                var bbLabelRt = bbLabelGo.AddComponent<RectTransform>();
+                bbLabelRt.anchorMin = new Vector2(0f, 0f);
+                bbLabelRt.anchorMax = new Vector2(1f, 0f);
+                bbLabelRt.pivot = new Vector2(0.5f, 0f);
+                bbLabelRt.anchoredPosition = new Vector2(0f, 6f);
+                bbLabelRt.sizeDelta = new Vector2(-10f, 38f);
+                CreateWorldText(bbLabelGo.transform, font, "▼ " + coordLabel, 21, new Color(0.88f, 0.96f, 1f, 1f));
+
+                beaconRoot.SetActive(false);
+                _worldVisuals.Add(visual);
+                ApplyStationWorldVisualState(visual, false, false, false);
+            }
+        }
+
+        private static Text CreateWorldText(Transform parent, Font font, string content, int fontSize, Color color)
+        {
+            var txtGo = new GameObject("Text");
+            txtGo.transform.SetParent(parent, false);
+            var rt = txtGo.AddComponent<RectTransform>();
+            rt.anchorMin = Vector2.zero;
+            rt.anchorMax = Vector2.one;
+            rt.offsetMin = new Vector2(3f, 0f);
+            rt.offsetMax = new Vector2(-3f, 0f);
+            var txt = txtGo.AddComponent<Text>();
+            txt.font = font;
+            txt.text = content;
+            txt.fontSize = fontSize;
+            txt.fontStyle = FontStyle.Bold;
+            txt.alignment = TextAnchor.MiddleCenter;
+            txt.color = color;
+            txt.horizontalOverflow = HorizontalWrapMode.Overflow;
+            txt.verticalOverflow = VerticalWrapMode.Overflow;
+            txt.raycastTarget = false;
+            return txt;
+        }
+
+        private void RefreshAct1WorldVisuals()
+        {
+            if (IsReplayMode)
+                return;
+
+            for (var i = 0; i < _worldVisuals.Count; i++)
+            {
+                var v = _worldVisuals[i];
+                if (v == null) continue;
+                var st = FindStation(v.SlotId);
+                if (st == null) continue;
+
+                var isDelivered = string.Equals(st.State, ProtocolConstants.SlotStates.Delivered, StringComparison.OrdinalIgnoreCase);
+                var isCarried = !string.IsNullOrEmpty(CarrySlot) &&
+                                string.Equals(st.SlotId, CarrySlot, StringComparison.OrdinalIgnoreCase);
+                ApplyStationWorldVisualState(v, st.IsRecognized, isCarried, isDelivered);
+            }
+        }
+
+        private void RefreshReplayWorldVisuals(string carrySlotId, bool s1Delivered, bool s2Delivered)
+        {
+            for (var i = 0; i < _worldVisuals.Count; i++)
+            {
+                var v = _worldVisuals[i];
+                if (v == null) continue;
+                var isDelivered = string.Equals(v.SlotId, ProtocolConstants.SlotIds.S1, StringComparison.OrdinalIgnoreCase)
+                    ? s1Delivered
+                    : s2Delivered;
+                var isCarried = !string.IsNullOrEmpty(carrySlotId) &&
+                                string.Equals(v.SlotId, carrySlotId, StringComparison.OrdinalIgnoreCase);
+                ApplyStationWorldVisualState(v, true, isCarried, isDelivered);
+            }
+        }
+
+        private static void ApplyStationWorldVisualState(StationWorldVisual v, bool isRecognized, bool isCarried, bool isDelivered)
+        {
+            if (v == null) return;
+
+            var cyan = new Color(0.22f, 0.91f, 1.00f, 0.95f);
+            var gold = new Color(1.00f, 0.745f, 0.231f, 1.00f);
+            var green = new Color(0.173f, 0.910f, 0.533f, 1.00f);
+
+            Color borderCol;
+            Color badgeBg;
+            Color badgeFg;
+            string badgeLabel;
+
+            if (isDelivered)
+            {
+                borderCol = green;
+                badgeBg = green;
+                badgeFg = new Color(0.03f, 0.12f, 0.06f, 1f);
+                badgeLabel = "✓ 已送达";
+            }
+            else if (isCarried)
+            {
+                borderCol = gold;
+                badgeBg = gold;
+                badgeFg = new Color(0.10f, 0.07f, 0.01f, 1f);
+                badgeLabel = "★ 携载中";
+            }
+            else if (isRecognized)
+            {
+                borderCol = new Color(0.38f, 0.70f, 0.95f, 0.92f);
+                badgeBg = new Color(0.12f, 0.28f, 0.44f, 0.94f);
+                badgeFg = Color.white;
+                badgeLabel = "等待接回";
+            }
+            else
+            {
+                borderCol = cyan;
+                badgeBg = new Color(0.08f, 0.34f, 0.48f, 0.92f);
+                badgeFg = new Color(0.82f, 0.96f, 1f, 1f);
+                badgeLabel = "待识别";
+            }
+
+            if (v.FloorOutline != null) v.FloorOutline.effectColor = borderCol;
+            if (v.BeaconOutline != null) v.BeaconOutline.effectColor = borderCol;
+            if (v.FloorStateBadgeBg != null) v.FloorStateBadgeBg.color = badgeBg;
+            if (v.FloorStateBadgeText != null)
+            {
+                v.FloorStateBadgeText.text = badgeLabel;
+                v.FloorStateBadgeText.color = badgeFg;
+            }
+            if (v.GuideBeam != null && v.GuideBeam.sharedMaterial != null)
+            {
+                v.GuideBeam.sharedMaterial.color = new Color(borderCol.r, borderCol.g, borderCol.b, 0.55f);
             }
         }
 
